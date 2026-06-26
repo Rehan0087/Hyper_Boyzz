@@ -1,8 +1,10 @@
 import os
 import logging
+from pathlib import Path
 from fastapi import FastAPI, Request, status, HTTPException
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, FileResponse
+from fastapi.staticfiles import StaticFiles
 from dotenv import load_dotenv
 
 # Load env variables from .env
@@ -35,6 +37,18 @@ async def validation_exception_handler(request: Request, exc: RequestValidationE
             "errors": exc.errors()
         }
     )
+
+# Resolve static directory path (works for both local dev and Docker)
+STATIC_DIR = Path(__file__).resolve().parent.parent / "static"
+
+@app.get("/", include_in_schema=False)
+async def root():
+    """Serve the UI at the root path."""
+    return FileResponse(str(STATIC_DIR / "index.html"))
+
+# Mount static files (CSS, JS, images if any)
+if STATIC_DIR.exists():
+    app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 
 @app.get("/health", status_code=status.HTTP_200_OK)
 async def health_check():

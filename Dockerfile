@@ -34,6 +34,7 @@ WORKDIR /home/appuser/service
 
 # Copy application source code
 COPY app/ ./app/
+COPY static/ ./static/
 COPY tests/ ./tests/
 
 # Change ownership
