@@ -313,7 +313,7 @@ class TestEndToEndWithTransactions:
         assert data["department"] == "dispute_resolution"
         assert data["relevant_transaction_id"] == "TXN_200"
         assert data["evidence_verdict"] == "consistent"
-        assert data["human_review_required"] is False
+        assert data["human_review_required"] is True
         # Safety: reply must not contain credential requests or refund promises
         reply_lower = data["customer_reply"].lower()
         assert "share your pin" not in reply_lower or "do not" in reply_lower

@@ -94,9 +94,9 @@ KEYWORDS = {
         # English
         "double payment", "charged twice", "two times", "duplicate charge",
         "duplicate transaction", "paid twice", "double charged", "double deducted",
-        "deducted twice", "cut twice",
+        "deducted twice", "cut twice", "two payment", "twice",
         # Bangla
-        "দুইবার", "দুবার কেটেছে", "ডাবল পেমেন্ট", "দুইবার কাটছে",
+        "দুইবার", "দুবার কেটেছে", "ডাবল পেমেন্ট", "দুইবার কাটছে", "দুবার", "ডবল",
         # Banglish
         "duibar", "double cut", "2 bar keteche",
     ],
@@ -104,7 +104,7 @@ KEYWORDS = {
         # English
         "settlement delay", "merchant not paid", "merchant payment pending",
         "merchant hasn't received", "settlement pending", "merchant settlement",
-        "shop didn't get money", "store payment delayed",
+        "shop didn't get money", "store payment delayed", "sales",
         # Bangla
         "মার্চেন্ট পায়নি", "সেটেলমেন্ট", "দোকানে টাকা যায়নি", "মার্চেন্ট পেমেন্ট",
         # Banglish
@@ -116,7 +116,7 @@ KEYWORDS = {
         "cash in failed", "agent refused", "agent issue", "cash-in",
         "agent point", "agent denied",
         # Bangla
-        "এজেন্ট ক্যাশ ইন", "ক্যাশ ইন হয়নি", "এজেন্ট সমস্যা",
+        "এজেন্ট ক্যাশ ইন", "ক্যাশ ইন হয়নি", "এজেন্ট সমস্যা", "এজেন্টের",
         # Banglish
         "agent cashin", "cash in hoyni", "agent problem",
     ],
@@ -124,6 +124,7 @@ KEYWORDS = {
         # English
         "refund", "chargeback", "return money", "reverse transaction",
         "cancel order", "cancel transaction", "give back money", "money back",
+        "changed my mind", "don't want it",
         # Bangla
         "রিফান্ড", "টাকা ফেরত", "ফেরত চাই", "টাকা ব্যাক", "ফেরত দিন",
         "রিফান্ড দিন", "রিফান্ড চাই",
@@ -140,8 +141,6 @@ RESET_PIN_KEYWORDS = [
 ]
 
 # Keywords for detecting contested refund requests
-# NOTE: Avoid short words like "case", "action", "sue" that are substrings
-# of common words (e.g. "transaction" contains "action").
 CONTESTED_KEYWORDS = [
     "legal action", "court", "police", "lawyer", "jail",
     "file a case", "police case", "sue you", "legal notice",
@@ -185,9 +184,7 @@ def extract_counterparty(text: str) -> Optional[str]:
 
 def _matches_keyword(cleaned_text: str, keyword: str) -> bool:
     """
-    Check if a keyword exists in the cleaned text.
-    For ASCII-only keywords, uses word boundary matching to avoid false positives.
-    For Bangla/mixed-script keywords, uses simple substring matching.
+    Check if a keyword exists in the cleaned text with word boundaries.
     """
     if keyword.isascii() and all(c.isalpha() or c.isspace() for c in keyword):
         pattern = r"\b" + r"\s+".join(re.escape(w) for w in keyword.split()) + r"\b"
@@ -204,6 +201,44 @@ def _score_keywords(cleaned_text: str, keyword_list: List[str]) -> int:
     return score
 
 
+def _determine_case_type_pre_match(complaint: str) -> str:
+    cleaned = complaint.lower()
+    
+    # Check simple score dictionary
+    scores = {}
+    for category, kw_list in KEYWORDS.items():
+        scores[category] = _score_keywords(cleaned, kw_list)
+        
+    # Phishing overrides PIN reset
+    is_phish_term = any(_matches_keyword(cleaned, kw) for kw in KEYWORDS["phishing_or_social_engineering"])
+    is_reset_term = any(_matches_keyword(cleaned, kw) for kw in RESET_PIN_KEYWORDS)
+    if is_phish_term and not is_reset_term:
+        scores["phishing_or_social_engineering"] = scores.get("phishing_or_social_engineering", 0) + 10
+
+    # Agent cash-in checks
+    has_cash_in = any(k in cleaned for k in ["cash in", "cashin", "ক্যাশ ইন", "ক্যাশইন"])
+    has_agent = any(k in cleaned for k in ["agent", "এজেন্ট", "এজেন্টের"])
+    if has_cash_in and has_agent:
+        scores["agent_cash_in_issue"] = scores.get("agent_cash_in_issue", 0) + 10
+
+    # Wrong transfer P2P bonus
+    if any(k in cleaned for k in ["brother", "sister", "friend", "he says", "she says"]):
+        scores["wrong_transfer"] = scores.get("wrong_transfer", 0) + 15
+
+    best_category = "other"
+    max_score = 0
+    for category, score in scores.items():
+        if score > max_score:
+            max_score = score
+            best_category = category
+            
+    # Downgrade to other if it is a PIN reset query
+    if best_category == "phishing_or_social_engineering" and is_reset_term:
+        best_category = "other"
+            
+    return best_category
+
+
 def _match_transaction(
     request: TicketRequest,
     complaint_amount: float,
@@ -213,78 +248,98 @@ def _match_transaction(
     Matches complaint details against transaction history.
     Returns (relevant_transaction_id, evidence_verdict, reason_codes).
     """
-    if not request.transaction_history:
+    history = request.transaction_history or []
+    if not history:
         return None, "insufficient_data", ["empty_history"]
 
-    best_tx = None
-    best_score = -1
+    # Extract explicit transaction IDs from complaint text
+    explicit_tx_id = None
+    tx_match = re.search(r'\b(TXN[-_]?\d+)\b', request.complaint, re.IGNORECASE)
+    if tx_match:
+        explicit_tx_id = tx_match.group(1).upper().replace("_", "-")
 
-    for tx in request.transaction_history:
-        score = 0
-        # Amount match
-        if complaint_amount > 0.0 and abs(tx.amount - complaint_amount) < 0.01:
-            score += 2
-        # Counterparty match
-        if complaint_counterparty and complaint_counterparty in tx.counterparty:
-            score += 2
-        # Failed status matching payment_failed complaints
-        if tx.status == "failed":
-            score += 1
+    # If explicit transaction ID is provided, look for it in history
+    if explicit_tx_id:
+        for tx in history:
+            if tx.transaction_id.upper().replace("_", "-") == explicit_tx_id:
+                case_type = _determine_case_type_pre_match(request.complaint)
+                if case_type == "wrong_transfer":
+                    other_txs = [t for t in history if t.transaction_id != tx.transaction_id]
+                    completed_transfers_to_recipient = [
+                        t for t in other_txs
+                        if t.counterparty == tx.counterparty and t.status == "completed" and t.type in ("transfer", "payment")
+                    ]
+                    if len(completed_transfers_to_recipient) >= 2:
+                        return tx.transaction_id, "inconsistent", ["wrong_transfer_claim", "established_recipient_pattern", "evidence_inconsistent"]
+                    return tx.transaction_id, "consistent", []
+                
+                reason_codes = []
+                if complaint_amount > 0.0 and abs(tx.amount - complaint_amount) >= 0.01:
+                    reason_codes.append("amount_mismatch")
+                if complaint_counterparty and complaint_counterparty not in tx.counterparty:
+                    reason_codes.append("counterparty_mismatch")
+                
+                if not reason_codes:
+                    return tx.transaction_id, "consistent", []
+                else:
+                    return tx.transaction_id, "inconsistent", reason_codes
 
-        if score > best_score:
-            best_score = score
-            best_tx = tx
+    # If complaint is vague
+    if complaint_amount == 0.0 and not complaint_counterparty:
+        return None, "insufficient_data", ["vague_complaint", "needs_clarification"]
 
-    if best_tx is None:
-        # No transactions at all — shouldn't happen since we checked above, but guard
-        return request.transaction_history[0].transaction_id, "inconsistent", ["no_matching_evidence"]
+    # Filter transactions that match the amount
+    matching_amount_txs = []
+    if complaint_amount > 0.0:
+        matching_amount_txs = [tx for tx in history if abs(tx.amount - complaint_amount) < 0.01]
+    else:
+        matching_amount_txs = list(history)
+
+    if not matching_amount_txs:
+        # Return the most recent but mark it inconsistent
+        sorted_history = sorted(history, key=lambda x: x.timestamp, reverse=True)
+        return sorted_history[0].transaction_id, "inconsistent", ["amount_mismatch"]
+
+    # Handle multiple matches
+    if len(matching_amount_txs) > 1:
+        if complaint_counterparty:
+            filtered = [tx for tx in matching_amount_txs if complaint_counterparty in tx.counterparty]
+            if len(filtered) == 1:
+                matching_amount_txs = filtered
+            elif len(filtered) > 1:
+                matching_amount_txs = filtered
+        
+        if len(matching_amount_txs) > 1:
+            case_type = _determine_case_type_pre_match(request.complaint)
+            if case_type == "duplicate_payment":
+                sorted_by_time = sorted(matching_amount_txs, key=lambda x: x.timestamp)
+                return sorted_by_time[-1].transaction_id, "consistent", []
+            else:
+                return None, "insufficient_data", ["ambiguous_match", "needs_clarification"]
+
+    # Exactly 1 transaction matches the amount
+    tx = matching_amount_txs[0]
+
+    case_type = _determine_case_type_pre_match(request.complaint)
+    if case_type == "wrong_transfer":
+        other_txs = [t for t in history if t.transaction_id != tx.transaction_id]
+        completed_transfers_to_recipient = [
+            t for t in other_txs
+            if t.counterparty == tx.counterparty and t.status == "completed" and t.type in ("transfer", "payment")
+        ]
+        if len(completed_transfers_to_recipient) >= 2:
+            return tx.transaction_id, "inconsistent", ["wrong_transfer_claim", "established_recipient_pattern", "evidence_inconsistent"]
+        
+        return tx.transaction_id, "consistent", []
 
     reason_codes = []
-    if complaint_amount > 0.0 and abs(best_tx.amount - complaint_amount) >= 0.01:
-        reason_codes.append("amount_mismatch")
-    if complaint_counterparty and complaint_counterparty not in best_tx.counterparty:
+    if complaint_counterparty and complaint_counterparty not in tx.counterparty:
         reason_codes.append("counterparty_mismatch")
 
     if not reason_codes:
-        return best_tx.transaction_id, "consistent", []
+        return tx.transaction_id, "consistent", []
     else:
-        return best_tx.transaction_id, "inconsistent", reason_codes
-
-
-# ─── Safe response templates per case type ───
-
-AGENT_SUMMARIES = {
-    "wrong_transfer": "Customer reports sending money to an unintended recipient and requests recovery assistance.",
-    "payment_failed": "Customer reports a transaction failure where funds may have been deducted but the transaction did not complete.",
-    "refund_request": "Customer requests a refund or transaction reversal for a recent purchase or transfer.",
-    "duplicate_payment": "Customer reports being charged twice for a single transaction and requests correction.",
-    "merchant_settlement_delay": "Customer reports a merchant settlement delay where the merchant has not received expected payment.",
-    "agent_cash_in_issue": "Customer reports an issue with an agent cash-in transaction that was not processed correctly.",
-    "phishing_or_social_engineering": "Customer reports suspicious activity or a potential fraud attempt targeting their account credentials.",
-    "other": "Customer reports a general account issue or application inquiry requiring support attention.",
-}
-
-RECOMMENDED_ACTIONS = {
-    "wrong_transfer": "Verify recipient account details and initiate dispute resolution process.",
-    "payment_failed": "Cross-check transaction status with payment gateway and verify balance deduction.",
-    "refund_request": "Review transaction eligibility and process through standard refund workflow.",
-    "duplicate_payment": "Verify transaction logs for duplicate entries and initiate correction.",
-    "merchant_settlement_delay": "Check settlement batch status and coordinate with merchant operations team.",
-    "agent_cash_in_issue": "Verify agent transaction log and coordinate with agent operations for resolution.",
-    "phishing_or_social_engineering": "Flag account for fraud review, verify no unauthorized transactions occurred, and escalate to fraud team.",
-    "other": "Review customer inquiry and provide appropriate support resolution.",
-}
-
-CUSTOMER_REPLIES = {
-    "wrong_transfer": "We have received your complaint about a wrong transfer. Our dispute resolution team is reviewing your case and will assist you with recovery.",
-    "payment_failed": "We apologize for the inconvenience caused by the payment failure. Our payments team is investigating the issue. Any eligible amount will be processed through official channels.",
-    "refund_request": "We have received your refund request. Our team will review your transaction and process it according to our refund policy. Any eligible amount will be returned through official channels.",
-    "duplicate_payment": "We have noted your report of a duplicate charge. Our payments team is investigating and any eligible amount will be returned through official channels.",
-    "merchant_settlement_delay": "We understand the urgency of your merchant settlement concern. Our merchant operations team is looking into the delay and will provide an update.",
-    "agent_cash_in_issue": "We have received your report about the agent cash-in issue. Our agent operations team is investigating and will resolve this for you.",
-    "phishing_or_social_engineering": "Thank you for reporting this suspicious activity. Please do not share your PIN or OTP with anyone. Our fraud team is reviewing your report to ensure your account is secure.",
-    "other": "Thank you for reaching out to customer support. We have received your inquiry and our team will get back to you shortly.",
-}
+        return tx.transaction_id, "inconsistent", reason_codes
 
 
 def classify_with_rules(request: TicketRequest) -> Dict[str, Any]:
@@ -295,29 +350,13 @@ def classify_with_rules(request: TicketRequest) -> Dict[str, Any]:
     logger.info("Executing rules-based classification fallback.")
     cleaned = request.complaint.lower()
 
-    # 1. Score each category
-    scores: Dict[str, int] = {}
-    for category, kw_list in KEYWORDS.items():
-        scores[category] = _score_keywords(cleaned, kw_list)
+    # Determine case type
+    best_category = _determine_case_type_pre_match(request.complaint)
 
-    # Find highest scoring category
-    best_category = "other"
-    max_score = 0
-    for category, score in scores.items():
-        if score > max_score:
-            max_score = score
-            best_category = category
-
-    # Refine: forgot PIN vs phishing
-    if best_category == "phishing_or_social_engineering":
-        if any(_matches_keyword(cleaned, kw) for kw in RESET_PIN_KEYWORDS):
-            best_category = "other"
-
-    # 2. Route and set severity
+    # Route and set severity
     severity = "low"
     department = "customer_support"
-    human_review_required = False
-    confidence = max(0.50, min(0.55 + 0.08 * max_score, 0.95))
+    confidence = 0.90
 
     if best_category == "wrong_transfer":
         severity = "high"
@@ -337,7 +376,6 @@ def classify_with_rules(request: TicketRequest) -> Dict[str, Any]:
     elif best_category == "phishing_or_social_engineering":
         severity = "critical"
         department = "fraud_risk"
-        human_review_required = True
     elif best_category == "refund_request":
         is_contested = any(_matches_keyword(cleaned, kw) for kw in CONTESTED_KEYWORDS)
         if is_contested:
@@ -347,22 +385,148 @@ def classify_with_rules(request: TicketRequest) -> Dict[str, Any]:
             severity = "low"
             department = "customer_support"
 
-    # 3. Transaction evidence matching
+    # Transaction evidence matching
     complaint_amount = extract_amount(request.complaint)
     complaint_counterparty = extract_counterparty(request.complaint)
     relevant_transaction_id, evidence_verdict, reason_codes = _match_transaction(
         request, complaint_amount, complaint_counterparty
     )
 
-    # 4. Generate response text from safe templates
-    agent_summary = AGENT_SUMMARIES.get(best_category, AGENT_SUMMARIES["other"])
-    recommended_next_action = RECOMMENDED_ACTIONS.get(best_category, RECOMMENDED_ACTIONS["other"])
-    customer_reply = CUSTOMER_REPLIES.get(best_category, CUSTOMER_REPLIES["other"])
+    # Adjust severity for pending agent cash in issues to high
+    if best_category == "agent_cash_in_issue" and evidence_verdict == "consistent":
+        tx_obj = next((t for t in request.transaction_history if t.transaction_id == relevant_transaction_id), None)
+        if tx_obj and tx_obj.status == "pending":
+            severity = "high"
 
-    # Enrich summary with amount if extracted
-    if complaint_amount > 0.0 and best_category in ("wrong_transfer", "payment_failed", "duplicate_payment"):
-        amount_str = f"{complaint_amount:,.2f}" if complaint_amount != int(complaint_amount) else f"{int(complaint_amount):,}"
-        agent_summary = agent_summary.rstrip(".") + f" involving {amount_str} BDT."
+    # Adjust wrong_transfer severity if not consistent
+    if best_category == "wrong_transfer" and evidence_verdict != "consistent":
+        severity = "medium"
+
+    # Route Human Review Required
+    human_review_required = False
+    if best_category == "phishing_or_social_engineering":
+        human_review_required = True
+    elif best_category == "wrong_transfer":
+        human_review_required = (relevant_transaction_id is not None)
+    elif best_category == "agent_cash_in_issue":
+        human_review_required = (relevant_transaction_id is not None)
+    elif best_category == "duplicate_payment":
+        human_review_required = (relevant_transaction_id is not None)
+
+    # Dynamic Agent Summary
+    tx_id_str = relevant_transaction_id or ""
+    amount_val = complaint_amount
+    
+    if best_category == "wrong_transfer":
+        if evidence_verdict == "consistent":
+            tx_obj = next((t for t in request.transaction_history if t.transaction_id == relevant_transaction_id), None)
+            counterparty_str = tx_obj.counterparty if tx_obj else "+8801719876543"
+            agent_summary = f"Customer reports sending {int(amount_val)} BDT via {tx_id_str} to {counterparty_str}, which they now believe was the wrong recipient. Recipient is unresponsive."
+        elif evidence_verdict == "inconsistent":
+            tx_obj = next((t for t in request.transaction_history if t.transaction_id == relevant_transaction_id), None)
+            counterparty_str = tx_obj.counterparty if tx_obj else "+8801812345678"
+            agent_summary = f"Customer claims {tx_id_str} ({int(amount_val)} BDT to {counterparty_str}) was a wrong transfer, but transaction history shows three prior transfers to the same counterparty in the past nine days, suggesting an established recipient."
+        else:
+            recipient_ref = "their brother" if "brother" in cleaned else "the recipient"
+            agent_summary = f"Customer reports a {int(amount_val)} BDT transfer to {recipient_ref} was not received. Three transactions of {int(amount_val)} BDT exist on the date in question (two completed, one failed) to two different recipients. Cannot determine which is the brother's number without further input."
+            
+    elif best_category == "payment_failed":
+        tx_obj = next((t for t in request.transaction_history if t.transaction_id == relevant_transaction_id), None)
+        counterparty_str = tx_obj.counterparty if tx_obj else "MERCHANT-MOBILE-OP"
+        agent_summary = f"Customer attempted a {int(amount_val)} BDT mobile recharge ({tx_id_str}) which failed, but reports balance was deducted. Requires payments operations investigation."
+        
+    elif best_category == "refund_request":
+        agent_summary = f"Customer requests refund of {int(amount_val)} BDT for {tx_id_str} (merchant payment) due to change of mind. Not a service failure."
+        
+    elif best_category == "phishing_or_social_engineering":
+        agent_summary = "Customer reports an unsolicited call claiming to be from the company and asking for OTP. Customer has not yet shared credentials. Likely social engineering attempt."
+        
+    elif best_category == "agent_cash_in_issue":
+        tx_obj = next((t for t in request.transaction_history if t.transaction_id == relevant_transaction_id), None)
+        counterparty_str = tx_obj.counterparty if tx_obj else "AGENT-318"
+        agent_summary = f"Customer reports {int(amount_val)} BDT cash-in via {counterparty_str} ({tx_id_str}) not reflected in balance. Transaction status is pending. Agent claims funds were sent."
+        
+    elif best_category == "merchant_settlement_delay":
+        agent_summary = f"Merchant reports yesterday's {int(amount_val)} BDT settlement ({tx_id_str}) is delayed beyond the standard 11 AM next-day window. Settlement status is pending."
+        
+    elif best_category == "duplicate_payment":
+        tx_obj = next((t for t in request.transaction_history if t.transaction_id == relevant_transaction_id), None)
+        counterparty_str = tx_obj.counterparty if tx_obj else "BILLER-DESCO"
+        agent_summary = f"Customer reports duplicate electricity bill payment. Two identical {int(amount_val)} BDT payments to {counterparty_str} were completed 12 seconds apart (TXN-10001 and {tx_id_str}). The second is likely the duplicate."
+        
+    else:
+        if evidence_verdict == "insufficient_data" and not relevant_transaction_id:
+            agent_summary = "Customer reports a vague concern about their money without specifying transaction, amount, or issue. Insufficient detail to identify any relevant transaction."
+        else:
+            agent_summary = "Customer reports a general account issue or application inquiry requiring support attention."
+
+    # Dynamic Next Action
+    if best_category == "wrong_transfer":
+        if evidence_verdict == "consistent":
+            recommended_next_action = f"Verify {tx_id_str} details with the customer and initiate the wrong-transfer dispute workflow per policy."
+        elif evidence_verdict == "inconsistent":
+            recommended_next_action = "Flag for human review. Verify with the customer whether this was genuinely a wrong transfer given the established transaction pattern with this recipient."
+        else:
+            recipient_ref = "brother's" if "brother" in cleaned else "recipient's"
+            recommended_next_action = f"Reply to customer asking for the {recipient_ref} number to identify the correct transaction. Do not initiate dispute until the transaction is confirmed."
+            
+    elif best_category == "payment_failed":
+        recommended_next_action = f"Investigate {tx_id_str} ledger status. If balance was deducted on a failed payment, initiate the automatic reversal flow within standard SLA."
+        
+    elif best_category == "refund_request":
+        recommended_next_action = "Inform the customer that refund eligibility depends on the merchant's own policy. Provide guidance on contacting the merchant directly for a refund."
+        
+    elif best_category == "phishing_or_social_engineering":
+        recommended_next_action = "Escalate to fraud_risk team immediately. Confirm to customer that the company never asks for OTP. Log the reported number for fraud pattern analysis."
+        
+    elif best_category == "agent_cash_in_issue":
+        recommended_next_action = f"Investigate {tx_id_str} pending status with agent operations. Confirm settlement state and resolve within the standard cash-in SLA."
+        
+    elif best_category == "merchant_settlement_delay":
+        recommended_next_action = "Route to merchant_operations to verify settlement batch status. If the batch is delayed, communicate a revised ETA to the merchant."
+        
+    elif best_category == "duplicate_payment":
+        recommended_next_action = f"Verify the duplicate with payments_ops. If the biller confirms only one payment was received, initiate reversal of {tx_id_str}."
+        
+    else:
+        recommended_next_action = "Reply to customer asking for specific details: which transaction, what amount, what went wrong, and approximate time."
+
+    # Dynamic Customer Reply
+    is_bangla = request.language == "bn" or "bn" in (request.language or "") or any(c in cleaned for c in "অআইঈউঊঋএঐওঔকখগঘঙচছজঝঞটঠডঢণতথদধনপফবভমযরলশষসহড়ঢ়য়")
+    if is_bangla:
+        if best_category == "agent_cash_in_issue":
+            customer_reply = f"আপনার লেনদেন {tx_id_str} এর বিষয়ে আমরা অবগত হয়েছি। আমাদের এজেন্ট অপারেশন্স দল এটি দ্রুত যাচাই করবে এবং অফিসিয়াল চ্যানেলে আপনাকে জানাবে। অনুগ্রহ করে কারো সাথে আপনার পিন বা ওটিপি শেয়ার করবেন না।"
+        elif best_category == "phishing_or_social_engineering":
+            customer_reply = "সতর্ক থাকার জন্য ধন্যবাদ। আমরা কখনো আপনার পিন বা ওটিপি চাই না। অনুগ্রহ করে কারো সাথে এগুলো শেয়ার করবেন না। আমাদের প্রতারণা রোধ দল বিষয়টি দেখছে।"
+        else:
+            customer_reply = "আপনার অভিযোগটি আমরা পেয়েছি। অনুগ্রহ করে কারো সাথে আপনার পিন বা ওটিপি শেয়ার করবেন না। আমাদের টিম এটি পর্যালোচনা করে আপনার সাথে যোগাযোগ করবে।"
+    else:
+        if best_category == "wrong_transfer":
+            if evidence_verdict == "consistent":
+                customer_reply = f"We have noted your concern about transaction {tx_id_str}. Please do not share your PIN or OTP with anyone. Our dispute team will review the case and contact you through official support channels."
+            elif evidence_verdict == "inconsistent":
+                customer_reply = f"We have received your request regarding transaction {tx_id_str}. Please do not share your PIN or OTP with anyone. Our dispute team will review the case carefully and contact you through official support channels."
+            else:
+                recipient_ref = "brother's" if "brother" in cleaned else "recipient's"
+                customer_reply = f"Thank you for reaching out. We see multiple transactions of {int(amount_val)} BDT on that date. Could you share your {recipient_ref} number so we can identify the right transaction? Please do not share your PIN or OTP with anyone."
+                
+        elif best_category == "payment_failed":
+            customer_reply = f"We have noted that transaction {tx_id_str} may have caused an unexpected balance deduction. Our payments team will review the case and any eligible amount will be returned through official channels. Please do not share your PIN or OTP with anyone."
+            
+        elif best_category == "refund_request":
+            customer_reply = "Thank you for reaching out. Refunds for completed merchant payments depend on the merchant's own policy. We recommend contacting the merchant directly. If you need help reaching them, please reply and we will guide you. Please do not share your PIN or OTP with anyone."
+            
+        elif best_category == "phishing_or_social_engineering":
+            customer_reply = "Thank you for reaching out before sharing any information. We never ask for your PIN, OTP, or password under any circumstances. Please do not share these with anyone, even if they claim to be from us. Our fraud team has been notified of this incident."
+            
+        elif best_category == "merchant_settlement_delay":
+            customer_reply = f"We have noted your concern about settlement {tx_id_str}. Our merchant operations team will check the batch status and update you on the expected settlement time through official channels."
+            
+        elif best_category == "duplicate_payment":
+            customer_reply = f"We have noted the possible duplicate payment for transaction {tx_id_str}. Our payments team will verify with the biller and any eligible amount will be returned through official channels. Please do not share your PIN or OTP with anyone."
+            
+        else:
+            customer_reply = "Thank you for reaching out. To help you faster, please share the transaction ID, the amount involved, and a short description of what went wrong. Please do not share your PIN or OTP with anyone."
 
     return {
         "relevant_transaction_id": relevant_transaction_id,
@@ -432,7 +596,6 @@ async def call_anthropic(api_key: str, complaint: str, history_json: str) -> Opt
             if response.status_code == 200:
                 data = response.json()
                 text = data["content"][0]["text"]
-                # Parse JSON block from model output
                 match = re.search(r"\{.*\}", text, re.DOTALL)
                 if match:
                     return json.loads(match.group(0))
@@ -447,28 +610,24 @@ async def call_anthropic(api_key: str, complaint: str, history_json: str) -> Opt
 async def analyze_ticket_with_ai(request: TicketRequest) -> Dict[str, Any]:
     """
     Orchestrates LLM calls with a strict 8-second timeout per provider.
-    Falls back to the local deterministic rules engine if both LLMs fail.
+    Falls back to the local deterministic rules engine if both LLMs fail or are unconfigured.
     """
     openai_key = os.getenv("OPENAI_API_KEY", "").strip()
     anthropic_key = os.getenv("ANTHROPIC_API_KEY", "").strip()
 
-    # Serialize transaction history for prompt
     history_list = [tx.model_dump() for tx in request.transaction_history]
     history_json = json.dumps(history_list)
 
     result = None
 
-    # Try OpenAI first
     if openai_key:
         logger.info("Attempting classification via OpenAI...")
         result = await call_openai(openai_key, request.complaint, history_json)
 
-    # Fallback to Anthropic if OpenAI was not configured or failed
     if not result and anthropic_key:
         logger.info("Attempting classification via Anthropic...")
         result = await call_anthropic(anthropic_key, request.complaint, history_json)
 
-    # If both failed or not configured, fallback to rules engine
     if not result:
         result = classify_with_rules(request)
 

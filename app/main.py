@@ -82,10 +82,7 @@ async def analyze_ticket(request: TicketRequest):
             result["evidence_verdict"] = "insufficient_data"
             if "reason_codes" not in result or not result["reason_codes"]:
                 result["reason_codes"] = ["empty_history"]
-        else:
-            # If history is not empty and verdict is insufficient_data, coerce it to inconsistent or handle it
-            if result.get("evidence_verdict") == "insufficient_data":
-                result["evidence_verdict"] = "inconsistent"
+
         
         # 3. Apply the Safety Interceptor Overrides on the response
         raw_reply = result.get("customer_reply", "")
