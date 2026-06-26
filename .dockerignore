@@ -1,0 +1,14 @@
+.git
+.gitignore
+.env
+.env.example
+.pytest_cache
+__pycache__
+venv
+.venv
+*.md
+*.log
+.vscode
+.idea
+Thumbs.db
+.DS_Store
