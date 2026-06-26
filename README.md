@@ -99,11 +99,25 @@ pip install -r requirements.txt
 ```
 
 ### 3. Run the Server
+On Windows, you can simply run:
+```cmd
+.\run.bat
+```
+*(This script will automatically verify/install requirements, open `http://127.0.0.1:8000/` in your default browser, and boot up the Uvicorn server.)*
+
+For manual start:
 ```bash
 uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload
 ```
 
 ### 4. Run the Test Suite
+On Windows, you can run:
+```cmd
+.\test.bat
+```
+*(This script runs the complete validation suite and prints formatted results.)*
+
+For manual test execution:
 ```bash
 pytest -v
 ```
@@ -125,3 +139,24 @@ docker run -d -p 8000:8000 --env-file .env --name investigator queuestorm-invest
 curl http://localhost:8000/health
 # → {"status": "ok"}
 ```
+
+---
+
+## 🧠 Submission Information & Explanations
+
+### 1. AI/Model Usage (Hybrid System)
+QueueStorm Investigator utilizes a **hybrid AI and rule-based system** designed for high reliability, speed, and safety:
+* **Primary LLMs**: If API keys are set in `.env`, the system attempts classification and reasoning using OpenAI's `gpt-4o-mini` or Anthropic's `claude-3.5-haiku` with a strict **8-second timeout** to stay well within the judge's request limits.
+* **Deterministic Fallback**: If LLM API keys are missing, rate-limited, or if the API call times out, the service automatically falls back to a locally executed rules engine. This engine uses bilingual pattern-matching (supporting English, Bangla, and Banglish) and regex-based extraction of transaction numbers and monetary amounts.
+
+### 2. Safety Logic (OTP/PIN/Refund/Reversal Safeguards)
+The system incorporates hardcoded interceptors in [safety_filters.py](file:///e:/Code/preli/app/safety_filters.py) that run after the classifier outputs to guarantee safety compliance:
+* **Credential Shield**: Replaces the customer reply with `"Please do not share your PIN or OTP with anyone."` if any key credential word (PIN, OTP, password, CVV) is requested or detected.
+* **Refund Guarantee Safeguard**: Any text promising direct refunds or reversals (e.g., "we will refund", "has been reversed") is rewritten to the compliant phrase: `"Any eligible amount will be returned through official channels."`
+* **Suspicious Routing Check**: If a prompt injection attempt is detected in the input complaint, or if the LLM output suggests third-party routing (e.g. WhatsApp, Telegram, external URLs), the ticket is immediately routed to the `fraud_risk` department with `human_review_required` set to `true`.
+
+### 3. Known Limitations
+* **Bilingual Nuances**: The local keyword matching fallback relies on specific word-boundary-aware dictionaries. While highly accurate, highly complex sentence structures or typos in critical words might lead the rules engine to classify a ticket as `other`.
+* **Out-of-History Events**: If a customer files a complaint about a transaction that occurred outside of the provided `transaction_history` array, the system correctly labels the verdict as `insufficient_data`.
+* **API Latency**: Under extreme network latency, API calls might default to the local fallback rules engine. This ensures the service remains responsive under the strict timeout threshold.
+
