@@ -10,7 +10,7 @@ An automated support ticket classification, evidence-matching, and routing web s
    - Built on FastAPI with strict validation utilizing Pydantic models for transactions, request inputs, and response outputs.
    - Customized error handlers to intercept validation errors and return `400 Bad Request` instead of the standard `422 Unprocessable Entity`.
 2. **Dual-Layer Analytics**:
-   - **LLM Engine**: Leverages OpenAI's `gpt-4o-mini` or Anthropic's `claude-3.5-haiku` to analyze complex multilingual customer complaints (English, Bangla, or mixed Banglish) and map them against transaction histories.
+   - **LLM Engine**: Leverages OpenAI's `gpt-4o-mini` or Anthropic's `claude-haiku-5-5` to analyze complex multilingual customer complaints (English, Bangla, or mixed Banglish) and map them against transaction histories.
    - **Deterministic Fallback**: Runs a local pattern-matching and regex extraction engine if LLM API keys are missing, rate-limited, or if the API call experiences a latency timeout (>8s).
 3. **Empty History Optimization (Short-Circuit)**:
    - Immediately detects empty `transaction_history` arrays, bypassing LLM transaction matching to set `relevant_transaction_id` to `null` and `evidence_verdict` to `insufficient_data` deterministically.
@@ -84,7 +84,7 @@ cp .env.example .env
 ```
 Fill in the API keys:
 - `OPENAI_API_KEY`: API key for GPT-4o-mini.
-- `ANTHROPIC_API_KEY`: API key for Claude 3.5 Haiku.
+- `ANTHROPIC_API_KEY`: API key for Claude Haiku 5.5 (model can be changed with `ANTHROPIC_MODEL`).
 *(If both keys are omitted, the application runs automatically on the local rules engine.)*
 
 ### 2. Install Dependencies
@@ -103,6 +103,10 @@ On Windows, you can simply run:
 ```cmd
 .\run.bat
 ```
+On Linux/macOS:
+```bash
+./run.sh
+```
 *(This script will automatically verify/install requirements, open `http://127.0.0.1:8000/` in your default browser, and boot up the Uvicorn server.)*
 
 For manual start:
@@ -114,6 +118,10 @@ uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload
 On Windows, you can run:
 ```cmd
 .\test.bat
+```
+On Linux/macOS:
+```bash
+./test.sh
 ```
 *(This script runs the complete validation suite and prints formatted results.)*
 
@@ -146,26 +154,29 @@ curl http://localhost:8000/health
 
 ### 1. AI/Model Usage (Hybrid System)
 QueueStorm Investigator utilizes a **hybrid AI and rule-based system** designed for high reliability, speed, and safety:
-* **Primary LLMs**: If API keys are set in `.env`, the system attempts classification and reasoning using OpenAI's `gpt-4o-mini` or Anthropic's `claude-3.5-haiku` with a strict **8-second timeout** to stay well within the judge's request limits.
+* **Primary LLMs**: If API keys are set in `.env`, the system attempts classification and reasoning using OpenAI's `gpt-4o-mini` or Anthropic's `claude-haiku-5-5` with a strict **8-second timeout** to stay well within the judge's request limits.
 * **Deterministic Fallback**: If LLM API keys are missing, rate-limited, or if the API call times out, the service automatically falls back to a locally executed rules engine. This engine uses bilingual pattern-matching (supporting English, Bangla, and Banglish) and regex-based extraction of transaction numbers and monetary amounts.
 
 ### 2. Safety Logic (OTP/PIN/Refund/Reversal Safeguards)
-The system incorporates hardcoded interceptors in [safety_filters.py](file:///e:/Code/preli/app/safety_filters.py) that run after the classifier outputs to guarantee safety compliance:
+The system incorporates hardcoded interceptors in [safety_filters.py](app/safety_filters.py) that run after the classifier outputs to guarantee safety compliance:
 * **Credential Shield**: Replaces the customer reply with `"Please do not share your PIN or OTP with anyone."` if any key credential word (PIN, OTP, password, CVV) is requested or detected.
 * **Refund Guarantee Safeguard**: Any text promising direct refunds or reversals (e.g., "we will refund", "has been reversed") is rewritten to the compliant phrase: `"Any eligible amount will be returned through official channels."`
 * **Suspicious Routing Check**: If a prompt injection attempt is detected in the input complaint, or if the LLM output suggests third-party routing (e.g. WhatsApp, Telegram, external URLs), the ticket is immediately routed to the `fraud_risk` department with `human_review_required` set to `true`.
 
-### 3. Known Limitations
+### 3. LLM Output Validation
+Every LLM answer is checked before use: enum fields must hold allowed values, the text fields must be non-empty, and `relevant_transaction_id` must exist in the submitted history. Confidence is clamped to 0–1. An answer that fails these checks is discarded and the next provider (or the local rules engine) is used, so a malformed LLM reply never causes a 500.
+
+### 4. Known Limitations
 * **Bilingual Nuances**: The local keyword matching fallback relies on specific word-boundary-aware dictionaries. While highly accurate, highly complex sentence structures or typos in critical words might lead the rules engine to classify a ticket as `other`.
 * **Out-of-History Events**: If a customer files a complaint about a transaction that occurred outside of the provided `transaction_history` array, the system correctly labels the verdict as `insufficient_data`.
 * **API Latency**: Under extreme network latency, API calls might default to the local fallback rules engine. This ensures the service remains responsive under the strict timeout threshold.
 
-### 4. MODELS (Required Deliverable)
+### 5. MODELS (Required Deliverable)
 This project is configured to run in a hybrid/fallback configuration supporting the following model options:
 * **GPT-4o-Mini** (via OpenAI API)
   - *Where it runs*: External OpenAI cloud API.
   - *Why it was chosen*: Best-in-class multi-lingual extraction accuracy, native JSON Schema formatting, and latency profiles well under the timeout envelope.
-* **Claude 3.5 Haiku** (via Anthropic API)
+* **Claude Haiku 5.5** (via Anthropic API)
   - *Where it runs*: External Anthropic cloud API.
   - *Why it was chosen*: Strong reasoning on transaction history logs, high reliability, and excellent fallback execution.
 * **Local Deterministic Classifier** (Bilingual Regex & scoring engine)

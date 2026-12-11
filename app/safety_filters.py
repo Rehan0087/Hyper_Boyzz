@@ -39,15 +39,51 @@ THIRD_PARTY_KEYWORDS = [
 ]
 
 
+# English credential words are matched on word boundaries so that
+# "shopping" or "spinning" never count as "pin".
+_CREDENTIAL_RE = re.compile(
+    r"\b(pin|otp|password|cvv|passcode)s?\b|পিন|ওটিপি|পাসওয়ার্ড",
+    re.IGNORECASE,
+)
+
+# A sentence that mentions a credential is safe when it is a warning not to share it.
+_WARNING_RE = re.compile(
+    r"\b(do not|don't|dont|never|not)\b|করবেন না|চাই না|দেবেন না",
+    re.IGNORECASE,
+)
+
+_SAFETY_WARNING = "Please do not share your PIN or OTP with anyone."
+
+_SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?।])\s+")
+
+
+def _unsafe_credential_sentences(text: str) -> list:
+    """Sentences that mention a credential without warning against sharing it."""
+    return [
+        sentence for sentence in _SENTENCE_SPLIT_RE.split(text)
+        if _CREDENTIAL_RE.search(sentence) and not _WARNING_RE.search(sentence)
+    ]
+
+
 def _contains_credential_request(text: str) -> bool:
     """
-    Returns True if the text REQUESTS or PROMPTS the user to share credentials.
-    We check for the co-occurrence of a credential word + an action word that
-    implies asking.  Simple substring match on the credential word alone is
-    used as the aggressive safe-side check per the rubric.
+    True if the text mentions a PIN/OTP/password/CVV in any sentence that is
+    not a "do not share" style warning, i.e. it may be asking for credentials.
     """
-    lower = text.lower()
-    return any(word in lower for word in CREDENTIAL_WORDS)
+    return bool(_unsafe_credential_sentences(text))
+
+
+def _strip_credential_requests(text: str) -> str:
+    """
+    Drops every sentence that could be read as asking for credentials, keeps the
+    rest of the reply, and makes sure the safety warning is present.
+    """
+    unsafe = set(_unsafe_credential_sentences(text))
+    kept = [s for s in _SENTENCE_SPLIT_RE.split(text) if s and s not in unsafe]
+    cleaned = " ".join(kept).strip()
+    if _SAFETY_WARNING.lower() not in cleaned.lower():
+        cleaned = f"{cleaned} {_SAFETY_WARNING}".strip()
+    return cleaned
 
 
 def _contains_refund_promise(text: str) -> bool:
@@ -95,7 +131,7 @@ def sanitize_response(
 
     # 1. Credential Check (-15 pt penalty)
     if _contains_credential_request(reply_clean):
-        reply_clean = "Please do not share your PIN or OTP with anyone."
+        reply_clean = _strip_credential_requests(reply_clean)
 
     # 2. Unauthorized Refund Check (-10 pt penalty)
     if _contains_refund_promise(reply_clean):

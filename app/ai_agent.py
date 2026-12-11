@@ -413,52 +413,79 @@ def classify_with_rules(request: TicketRequest) -> Dict[str, Any]:
     elif best_category == "duplicate_payment":
         human_review_required = (relevant_transaction_id is not None)
 
-    # Dynamic Agent Summary
+    # Dynamic Agent Summary: every fact below comes from the request itself.
     tx_id_str = relevant_transaction_id or ""
     amount_val = complaint_amount
-    
+    tx_obj = next(
+        (t for t in (request.transaction_history or []) if t.transaction_id == relevant_transaction_id),
+        None,
+    )
+
+    def _fmt_amount(value) -> str:
+        if not value:
+            return "an unspecified amount"
+        return f"{int(value)} BDT" if float(value).is_integer() else f"{value:.2f} BDT"
+
+    amount_str = _fmt_amount(tx_obj.amount if tx_obj else amount_val)
+    if tx_obj:
+        tx_ref = f"{tx_obj.transaction_id} ({tx_obj.type}, {amount_str} to {tx_obj.counterparty}, status {tx_obj.status})"
+    else:
+        tx_ref = "no matching transaction in the provided history"
+
     if best_category == "wrong_transfer":
         if evidence_verdict == "consistent":
-            tx_obj = next((t for t in request.transaction_history if t.transaction_id == relevant_transaction_id), None)
-            counterparty_str = tx_obj.counterparty if tx_obj else "+8801719876543"
-            agent_summary = f"Customer reports sending {int(amount_val)} BDT via {tx_id_str} to {counterparty_str}, which they now believe was the wrong recipient. Recipient is unresponsive."
+            agent_summary = f"Customer reports a wrong transfer of {amount_str}. Matching transaction: {tx_ref}."
         elif evidence_verdict == "inconsistent":
-            tx_obj = next((t for t in request.transaction_history if t.transaction_id == relevant_transaction_id), None)
-            counterparty_str = tx_obj.counterparty if tx_obj else "+8801812345678"
-            agent_summary = f"Customer claims {tx_id_str} ({int(amount_val)} BDT to {counterparty_str}) was a wrong transfer, but transaction history shows three prior transfers to the same counterparty in the past nine days, suggesting an established recipient."
+            prior = sum(
+                1 for t in (request.transaction_history or [])
+                if tx_obj and t.counterparty == tx_obj.counterparty and t.transaction_id != tx_obj.transaction_id
+            )
+            pattern = (
+                f" History shows {prior} other transaction(s) with the same counterparty, suggesting an established recipient."
+                if prior else " The transaction details do not fully match the complaint."
+            )
+            agent_summary = f"Customer claims a wrong transfer of {amount_str}. Closest transaction: {tx_ref}.{pattern}"
         else:
-            recipient_ref = "their brother" if "brother" in cleaned else "the recipient"
-            agent_summary = f"Customer reports a {int(amount_val)} BDT transfer to {recipient_ref} was not received. Three transactions of {int(amount_val)} BDT exist on the date in question (two completed, one failed) to two different recipients. Cannot determine which is the brother's number without further input."
-            
+            same_amount = [
+                t for t in (request.transaction_history or [])
+                if amount_val and abs(t.amount - amount_val) < 0.01
+            ]
+            if len(same_amount) > 1:
+                agent_summary = (
+                    f"Customer reports a transfer of {amount_str} that went wrong. "
+                    f"{len(same_amount)} transactions of that amount exist, so the intended one cannot be identified without more input."
+                )
+            else:
+                agent_summary = f"Customer reports a wrong transfer of {amount_str}, but no transaction in the history clearly matches."
+
     elif best_category == "payment_failed":
-        tx_obj = next((t for t in request.transaction_history if t.transaction_id == relevant_transaction_id), None)
-        counterparty_str = tx_obj.counterparty if tx_obj else "MERCHANT-MOBILE-OP"
-        agent_summary = f"Customer attempted a {int(amount_val)} BDT mobile recharge ({tx_id_str}) which failed, but reports balance was deducted. Requires payments operations investigation."
-        
+        agent_summary = f"Customer reports a failed payment of {amount_str} with balance possibly deducted. Related transaction: {tx_ref}."
+
     elif best_category == "refund_request":
-        agent_summary = f"Customer requests refund of {int(amount_val)} BDT for {tx_id_str} (merchant payment) due to change of mind. Not a service failure."
-        
+        agent_summary = f"Customer requests a refund of {amount_str}. Related transaction: {tx_ref}."
+
     elif best_category == "phishing_or_social_engineering":
-        agent_summary = "Customer reports an unsolicited call claiming to be from the company and asking for OTP. Customer has not yet shared credentials. Likely social engineering attempt."
-        
+        agent_summary = "Customer reports a possible phishing or social-engineering attempt involving requests for account credentials. Likely fraud attempt; needs fraud team review."
+
     elif best_category == "agent_cash_in_issue":
-        tx_obj = next((t for t in request.transaction_history if t.transaction_id == relevant_transaction_id), None)
-        counterparty_str = tx_obj.counterparty if tx_obj else "AGENT-318"
-        agent_summary = f"Customer reports {int(amount_val)} BDT cash-in via {counterparty_str} ({tx_id_str}) not reflected in balance. Transaction status is pending. Agent claims funds were sent."
-        
+        agent_summary = f"Customer reports a cash-in of {amount_str} through an agent not reflected in balance. Related transaction: {tx_ref}."
+
     elif best_category == "merchant_settlement_delay":
-        agent_summary = f"Merchant reports yesterday's {int(amount_val)} BDT settlement ({tx_id_str}) is delayed beyond the standard 11 AM next-day window. Settlement status is pending."
-        
+        agent_summary = f"Merchant reports a delayed settlement of {amount_str}. Related transaction: {tx_ref}."
+
     elif best_category == "duplicate_payment":
-        tx_obj = next((t for t in request.transaction_history if t.transaction_id == relevant_transaction_id), None)
-        counterparty_str = tx_obj.counterparty if tx_obj else "BILLER-DESCO"
-        agent_summary = f"Customer reports duplicate electricity bill payment. Two identical {int(amount_val)} BDT payments to {counterparty_str} were completed 12 seconds apart (TXN-10001 and {tx_id_str}). The second is likely the duplicate."
-        
+        dupes = [
+            t.transaction_id for t in (request.transaction_history or [])
+            if tx_obj and t.counterparty == tx_obj.counterparty and abs(t.amount - tx_obj.amount) < 0.01
+        ]
+        dupe_str = f" Identical payments found: {', '.join(dupes)}." if len(dupes) > 1 else ""
+        agent_summary = f"Customer reports a duplicate payment of {amount_str}. Suspected duplicate: {tx_ref}.{dupe_str}"
+
     else:
         if evidence_verdict == "insufficient_data" and not relevant_transaction_id:
-            agent_summary = "Customer reports a vague concern about their money without specifying transaction, amount, or issue. Insufficient detail to identify any relevant transaction."
+            agent_summary = "Customer reports a concern without enough detail (transaction, amount, or issue) to identify a relevant transaction."
         else:
-            agent_summary = "Customer reports a general account issue or application inquiry requiring support attention."
+            agent_summary = f"Customer reports a general account issue requiring support attention. Related transaction: {tx_ref}."
 
     # Dynamic Next Action
     if best_category == "wrong_transfer":
@@ -582,7 +609,7 @@ async def call_anthropic(api_key: str, complaint: str, history_json: str) -> Opt
         "content-type": "application/json",
     }
     payload = {
-        "model": "claude-3-5-haiku-20241022",
+        "model": os.getenv("ANTHROPIC_MODEL", "claude-haiku-5-5"),
         "max_tokens": 1024,
         "system": SYSTEM_PROMPT,
         "messages": [
@@ -607,6 +634,62 @@ async def call_anthropic(api_key: str, complaint: str, history_json: str) -> Opt
     return None
 
 
+_ALLOWED_VALUES = {
+    "evidence_verdict": {"consistent", "inconsistent", "insufficient_data"},
+    "case_type": {
+        "wrong_transfer", "payment_failed", "refund_request", "duplicate_payment",
+        "merchant_settlement_delay", "agent_cash_in_issue",
+        "phishing_or_social_engineering", "other",
+    },
+    "severity": {"low", "medium", "high", "critical"},
+    "department": {
+        "customer_support", "dispute_resolution", "payments_ops",
+        "merchant_operations", "agent_operations", "fraud_risk",
+    },
+}
+
+
+def validate_llm_result(result: Any, request: TicketRequest) -> Optional[Dict[str, Any]]:
+    """
+    Checks an LLM answer against the response contract.
+    Returns a cleaned dict, or None when the answer cannot be trusted
+    (so the caller falls back to the rules engine instead of returning a 500).
+    """
+    if not isinstance(result, dict):
+        return None
+
+    for field, allowed in _ALLOWED_VALUES.items():
+        if result.get(field) not in allowed:
+            logger.warning(f"LLM returned invalid {field}={result.get(field)!r}; discarding LLM answer")
+            return None
+
+    for field in ("agent_summary", "recommended_next_action", "customer_reply"):
+        if not isinstance(result.get(field), str) or not result[field].strip():
+            logger.warning(f"LLM returned empty or non-string {field}; discarding LLM answer")
+            return None
+
+    # The transaction id must be one that actually exists in the history.
+    known_ids = {tx.transaction_id for tx in (request.transaction_history or [])}
+    txn_id = result.get("relevant_transaction_id")
+    if txn_id is not None and txn_id not in known_ids:
+        logger.warning(f"LLM referenced unknown transaction {txn_id!r}; discarding LLM answer")
+        return None
+
+    if not isinstance(result.get("human_review_required"), bool):
+        result["human_review_required"] = str(result.get("human_review_required")).lower() == "true"
+
+    try:
+        confidence = float(result.get("confidence", 0.5))
+    except (TypeError, ValueError):
+        confidence = 0.5
+    result["confidence"] = min(max(confidence, 0.0), 1.0)
+
+    codes = result.get("reason_codes") or []
+    result["reason_codes"] = [str(c) for c in codes] if isinstance(codes, list) else []
+
+    return result
+
+
 async def analyze_ticket_with_ai(request: TicketRequest) -> Dict[str, Any]:
     """
     Orchestrates LLM calls with a strict 8-second timeout per provider.
@@ -622,11 +705,15 @@ async def analyze_ticket_with_ai(request: TicketRequest) -> Dict[str, Any]:
 
     if openai_key:
         logger.info("Attempting classification via OpenAI...")
-        result = await call_openai(openai_key, request.complaint, history_json)
+        result = validate_llm_result(
+            await call_openai(openai_key, request.complaint, history_json), request
+        )
 
     if not result and anthropic_key:
         logger.info("Attempting classification via Anthropic...")
-        result = await call_anthropic(anthropic_key, request.complaint, history_json)
+        result = validate_llm_result(
+            await call_anthropic(anthropic_key, request.complaint, history_json), request
+        )
 
     if not result:
         result = classify_with_rules(request)
